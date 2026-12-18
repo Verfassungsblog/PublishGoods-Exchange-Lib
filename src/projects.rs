@@ -608,7 +608,7 @@ impl Ord for PersonOrString{
             PersonOrString::NameString(ns) => ns.split(" ").last().unwrap_or(""),
         };
 
-        let cmp_b = match self{
+        let cmp_b = match other{
             PersonOrString::Person(person) => &person.last_names,
             PersonOrString::NameString(ns) => ns.split(" ").last().unwrap_or(""),
         };
@@ -767,6 +767,29 @@ pub struct PreparedFile {
     pub filename: String,
     /// `uploads/<id>`
     pub path: String,
+}
+
+#[cfg(test)]
+mod person_or_string_tests {
+    use super::*;
+
+    #[test]
+    fn sorts_by_last_name() {
+        let mut persons = vec![
+            PersonOrString::NameString("Ada Lovelace".to_string()),
+            PersonOrString::NameString("Grace Hopper".to_string()),
+            PersonOrString::NameString("Alan Turing".to_string()),
+        ];
+        persons.sort();
+        let names: Vec<_> = persons
+            .iter()
+            .map(|p| match p {
+                PersonOrString::NameString(name) => name.as_str(),
+                PersonOrString::Person(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(names, ["Grace Hopper", "Ada Lovelace", "Alan Turing"]);
+    }
 }
 
 #[cfg(test)]
