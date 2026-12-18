@@ -25,7 +25,9 @@ pub enum Message{
     TemplateDataResult(TemplateDataResult),
     RenderingRequestStatus(RenderingStatus),
     CommunicationError(CommunicationError),
-    UnexpectedError(String)
+    UnexpectedError(String),
+    /// Must stay the last variant: bincode encodes variants by position
+    RenderingRequestV2(RenderingRequestV2),
 }
 
 #[derive(bincode::Decode, bincode::Encode)]
@@ -39,8 +41,10 @@ pub struct TemplateDataResult{
 }
 
 impl TemplateContents{
+    /// Reads the template directory at `path` recursively.
+    /// A top-level `.git` entry (template directories are git repositories) is not included.
     pub async fn from_path(path: PathBuf) -> tokio::io::Result<TemplateContents>{
-        let contents = recursive_read_dir_async(path).await?;
+        let contents = read_dir_skipping(path, &[".git"]).await?;
 
         Ok(TemplateContents{
             contents,
@@ -59,8 +63,14 @@ impl TemplateContents{
     }
 }
 
-#[async_recursion]
 pub async fn recursive_read_dir_async(path: PathBuf) -> tokio::io::Result<Vec<FileOrFolder>> {
+    read_dir_skipping(path, &[]).await
+}
+
+/// Reads a directory recursively, leaving out its direct entries named in `skip`
+/// (entries of subdirectories are never skipped).
+#[async_recursion]
+async fn read_dir_skipping(path: PathBuf, skip: &'static [&'static str]) -> tokio::io::Result<Vec<FileOrFolder>> {
     let mut contents: Vec<FileOrFolder> = Vec::new();
     let mut entries = tokio::fs::read_dir(path).await?;
 
@@ -76,12 +86,16 @@ pub async fn recursive_read_dir_async(path: PathBuf) -> tokio::io::Result<Vec<Fi
             }
         };
 
+        if skip.contains(&file_name.as_str()) {
+            continue;
+        }
+
         let metadata = entry.metadata().await?;
 
         if metadata.is_dir() {
             contents.push(FileOrFolder::Folder(NamedFolder {
                 name: file_name,
-                contents: recursive_read_dir_async(path).await?
+                contents: read_dir_skipping(path, &[]).await?
             }));
         } else {
             contents.push(FileOrFolder::File(NamedFile {
@@ -228,6 +242,33 @@ pub struct RenderingRequest{
     pub export_formats: Vec<String>
 }
 
+/// Request to render a project of a v2 template
+#[derive(bincode::Decode, bincode::Encode)]
+pub struct RenderingRequestV2{
+    /// Random uuid to identify the rendering request
+    #[bincode(with_serde)]
+    pub request_id: uuid::Uuid,
+    /// Context of the Handlebars templates: a [`projects::PreparedProjectV2`] as JSON
+    pub context: String,
+    /// Contains files uploaded to the project, especially images from image blocks
+    pub project_uploaded_files: FilesOnMemoryOrHarddrive,
+    /// id of the template the project uses
+    #[bincode(with_serde)]
+    pub template_id: uuid::Uuid,
+    /// id of the version of the template
+    #[bincode(with_serde)]
+    pub template_version_id: uuid::Uuid,
+    /// Export format names to render
+    pub export_formats: Vec<String>
+}
+
+impl RenderingRequestV2 {
+    /// The context as JSON value, for rendering
+    pub fn context_value(&self) -> serde_json::Result<serde_json::Value> {
+        serde_json::from_str(&self.context)
+    }
+}
+
 #[derive(bincode::Decode, bincode::Encode, Serialize, Deserialize)]
 pub enum FilesOnMemoryOrHarddrive{
     /// Contains the files directly
@@ -321,4 +362,96 @@ pub async fn send_message(socket: &mut TlsStream<TcpStream>, message: Message) -
     }
 
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(contents: &[FileOrFolder]) -> Vec<String> {
+        let mut names: Vec<String> = contents.iter().map(|entry| match entry {
+            FileOrFolder::File(f) => f.name.clone(),
+            FileOrFolder::Folder(f) => f.name.clone(),
+        }).collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn from_path_skips_top_level_git_only() {
+        let dir = std::env::temp_dir().join(format!("vb-exchange-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(dir.join("assets/.git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(dir.join("template.json"), "{}").unwrap();
+
+        let template = TemplateContents::from_path(dir.clone()).await.unwrap();
+        assert_eq!(names(&template.contents), vec!["assets", "template.json"]);
+        let Some(FileOrFolder::Folder(assets)) = template.contents.iter().find(|e| matches!(e, FileOrFolder::Folder(f) if f.name == "assets")) else { panic!() };
+        assert_eq!(names(&assets.contents), vec![".git"]);
+
+        // the unfiltered reader still includes everything
+        let all = recursive_read_dir_async(dir.clone()).await.unwrap();
+        assert_eq!(names(&all), vec![".git", "assets", "template.json"]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rendering_request_v2_tests {
+    use super::*;
+
+    fn encode(message: &Message) -> Vec<u8> {
+        bincode::encode_to_vec(message, bincode::config::standard()).unwrap()
+    }
+
+    #[test]
+    fn existing_variants_keep_their_index() {
+        // bincode encodes the variant index first, older peers must still understand these
+        assert_eq!(encode(&Message::UnexpectedError(String::new()))[0], 5);
+        let request = Message::RenderingRequestV2(RenderingRequestV2 {
+            request_id: uuid::Uuid::new_v4(),
+            context: r#"{"views":{}}"#.to_string(),
+            project_uploaded_files: FilesOnMemoryOrHarddrive::Memory(vec![]),
+            template_id: uuid::Uuid::new_v4(),
+            template_version_id: uuid::Uuid::new_v4(),
+            export_formats: vec!["pdf".to_string()],
+        });
+        let bytes = encode(&request);
+        assert_eq!(bytes[0], 6);
+        let (decoded, _): (Message, _) =
+            bincode::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        let Message::RenderingRequestV2(decoded) = decoded else {
+            panic!("decoded another variant")
+        };
+        assert_eq!(decoded.context_value().unwrap(), serde_json::json!({"views": {}}));
+        assert_eq!(decoded.export_formats, vec!["pdf".to_string()]);
+    }
+
+    #[test]
+    fn sections_serialize_values_next_to_structure() {
+        use projects::*;
+        let id = uuid::Uuid::nil();
+        let section = PreparedSectionV2 {
+            id,
+            view: "chapter".to_string(),
+            values: PreparedValues::from([
+                ("title".to_string(), PreparedValue::Text("One".to_string())),
+                ("pages".to_string(), PreparedValue::Int(3)),
+                (
+                    "authors".to_string(),
+                    PreparedValue::Persons(vec![PersonOrString::NameString("Ada".to_string())]),
+                ),
+            ]),
+            sub: HashMap::new(),
+            children: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(&section).unwrap(),
+            serde_json::json!({
+                "id": id, "view": "chapter", "title": "One", "pages": 3,
+                "authors": [{"NameString": "Ada"}], "sub": {}, "children": []
+            })
+        );
+    }
 }

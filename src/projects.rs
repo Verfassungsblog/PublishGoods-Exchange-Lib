@@ -350,7 +350,7 @@ pub struct PreparedMetadata{
     pub custom_fields: JsonMap,
 }
 
-#[derive(Serialize, Deserialize, Encode, Decode)]
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, Clone)]
 pub struct DetailedDate{
     pub year: u32,
     pub month: Option<u32>,
@@ -361,7 +361,7 @@ pub struct DetailedDate{
     pub day_weekday: Option<WeekdayName>,
 }
 
-#[derive(Serialize, Deserialize, Encode, Decode)]
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, Clone)]
 pub struct MonthName{
     pub january: bool,
     pub february: bool,
@@ -412,7 +412,7 @@ impl From<u32> for MonthName{
     }
 }
 
-#[derive(Serialize, Deserialize, Encode, Decode)]
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, Clone)]
 pub struct WeekdayName{
     pub monday: bool,
     pub tuesday: bool,
@@ -539,7 +539,7 @@ pub struct PreparedSection{
     pub endnotes: Vec<PreparedEndnote>
 }
 
-#[derive(Serialize, Deserialize, Encode, Decode)]
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, Clone)]
 pub struct PreparedEndnote{
     pub num: usize,
     #[bincode(with_serde)]
@@ -617,7 +617,7 @@ impl Ord for PersonOrString{
     }
 }
 
-#[derive(Serialize, Deserialize, Encode, Decode)]
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, Clone)]
 pub struct PreparedContentBlock{
     pub id: String,
     pub block_type: BlockType,
@@ -632,6 +632,141 @@ pub enum BlockType{
     List,
     Quote,
     Image
+}
+
+/// Context of the Handlebars templates of v2 templates, sent as JSON in a [`crate::RenderingRequestV2`].
+///
+/// The content of a v2 project is defined by the layout of its template: one section per root
+/// view, the sections of their sub views and the children the user added. Every section carries the
+/// values of its view's fields under the field names, next to the structural keys `id`, `view`,
+/// `sub` and `children` (which therefore can't be field names).
+///
+/// ```text
+/// {
+///   "project": {"id", "title", "description", "template_id"},
+///   "views": {"<root view>": <section>},
+///   "aggregated": {"<persons field>": [<person>]},   // over every exported section, deduplicated
+///   "warnings": ["..."]
+/// }
+/// <section> = {"id", "view", "<field>": <value>, ..., "sub": {"<sub view>": <section>}, "children": [<section>]}
+/// ```
+///
+/// Values by field type (see [`PreparedValue`]): text-like fields, `csl_style` and `ddc` are
+/// strings, numbers numbers, checkboxes booleans, dates [`DetailedDate`], date times
+/// [`PreparedDateTime`], times `"HH:MM:SS"`, radio / single select [`PreparedChoice`], multiple
+/// select / uploads / persons / languages / GND tags always arrays, block editors
+/// [`PreparedContent`], field groups objects, lists arrays of objects. Fields without value are
+/// missing.
+///
+/// Porting templates of the legacy layout (`metadata`, `settings`, `contents` → `section`):
+///
+/// | Old path | New path |
+/// |---|---|
+/// | `metadata.X` | `views.metadata.X` |
+/// | `settings.cover_image_path` | `views.settings.cover_image.0.path` |
+/// | `settings.X` | `views.settings.X` |
+/// | `sections` | `views.contents.children` |
+/// | section `children` (blocks) | `content.blocks` |
+/// | section `endnotes` | `content.endnotes` |
+/// | section `sub_sections` | `children` |
+/// | `section.metadata.X` | `section.X` |
+/// | `section.metadata.lang` | `section.language.0` |
+/// | combined authors / editors | `aggregated.authors` / `aggregated.editors` |
+#[derive(Serialize, Debug, Clone)]
+pub struct PreparedProjectV2 {
+    pub project: PreparedProjectInfo,
+    /// Section of each root view, keyed by view name
+    pub views: HashMap<String, PreparedSectionV2>,
+    /// For every `persons` field name: the persons of that field over all exported sections,
+    /// deduplicated and sorted by last name
+    pub aggregated: HashMap<String, Vec<PersonOrString>>,
+    /// Problems found while preparing, e.g. required fields without value
+    pub warnings: Vec<String>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct PreparedProjectInfo {
+    pub id: uuid::Uuid,
+    pub title: String,
+    pub description: Option<String>,
+    pub template_id: uuid::Uuid,
+}
+
+/// A section of a v2 project, see [`PreparedProjectV2`]
+#[derive(Serialize, Debug, Clone)]
+pub struct PreparedSectionV2 {
+    pub id: uuid::Uuid,
+    /// Name of the view the section is an instance of
+    pub view: String,
+    /// Values by field name
+    #[serde(flatten)]
+    pub values: PreparedValues,
+    /// Sections of the view's sub views, keyed by view name
+    pub sub: HashMap<String, PreparedSectionV2>,
+    /// Sections added by the user, in order
+    pub children: Vec<PreparedSectionV2>,
+}
+
+pub type PreparedValues = std::collections::BTreeMap<String, PreparedValue>;
+
+/// Value of a field, see [`PreparedProjectV2`] for which type yields which variant
+#[derive(Serialize, Debug, Clone)]
+#[serde(untagged)]
+pub enum PreparedValue {
+    Text(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Date(DetailedDate),
+    DateTime(PreparedDateTime),
+    Choice(PreparedChoice),
+    Choices(Vec<PreparedChoice>),
+    Content(PreparedContent),
+    Files(Vec<PreparedFile>),
+    Group(PreparedValues),
+    List(Vec<PreparedValues>),
+    Persons(Vec<PersonOrString>),
+    Languages(Vec<Language>),
+    Keywords(Vec<Keyword>),
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct PreparedDateTime {
+    pub date: DetailedDate,
+    /// `HH:MM`
+    pub time: String,
+    /// ISO 8601 without time zone, e.g. `2026-12-18T14:05:00`
+    pub iso: String,
+}
+
+/// Value of a radio button or select
+#[derive(Serialize, Debug, Clone)]
+pub struct PreparedChoice {
+    /// Name of the selected option, `None` for free text
+    pub name: Option<String>,
+    /// Label of the selected option (its name if it has none), or the free text
+    pub label: String,
+    /// Whether this is free text instead of an option
+    pub other: bool,
+}
+
+/// Content of a block editor
+#[derive(Serialize, Debug, Clone)]
+pub struct PreparedContent {
+    /// Id of the document
+    pub id: uuid::Uuid,
+    pub blocks: Vec<PreparedContentBlock>,
+    /// Endnotes of this document, numbered from 1
+    pub endnotes: Vec<PreparedEndnote>,
+}
+
+/// An uploaded file, available to the template at `path`
+#[derive(Serialize, Debug, Clone)]
+pub struct PreparedFile {
+    pub id: uuid::Uuid,
+    pub filename: String,
+    /// `uploads/<id>`
+    pub path: String,
 }
 
 #[cfg(test)]
