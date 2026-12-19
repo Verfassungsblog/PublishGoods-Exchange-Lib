@@ -775,7 +775,7 @@ mod person_or_string_tests {
 
     #[test]
     fn sorts_by_last_name() {
-        let mut persons = vec![
+        let mut persons = [
             PersonOrString::NameString("Ada Lovelace".to_string()),
             PersonOrString::NameString("Grace Hopper".to_string()),
             PersonOrString::NameString("Alan Turing".to_string()),
