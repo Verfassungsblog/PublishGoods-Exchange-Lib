@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use bincode::{Decode, Encode};
-use chrono::{Datelike, Month, NaiveDate, NaiveDateTime};
+use chrono::{Datelike, Month, NaiveDate, NaiveDateTime, Timelike};
 use language::Language;
 use serde::{Deserialize, Serialize};
 use serde_json::value::Value;
@@ -653,7 +653,7 @@ pub enum BlockType{
 ///
 /// Values by field type (see [`PreparedValue`]): text-like fields, `csl_style` and `ddc` are
 /// strings, numbers numbers, checkboxes booleans, dates [`DetailedDate`], date times
-/// [`PreparedDateTime`], times `"HH:MM:SS"`, radio / single select [`PreparedChoice`], multiple
+/// [`PreparedDateTime`], times [`DetailedTime`], radio / single select [`PreparedChoice`], multiple
 /// select / uploads / persons / languages / GND tags always arrays, block editors
 /// [`PreparedContent`], field groups objects, lists arrays of objects. Fields without value are
 /// missing.
@@ -719,6 +719,7 @@ pub enum PreparedValue {
     Bool(bool),
     Date(DetailedDate),
     DateTime(PreparedDateTime),
+    Time(DetailedTime),
     Choice(PreparedChoice),
     Choices(Vec<PreparedChoice>),
     Content(PreparedContent),
@@ -733,10 +734,54 @@ pub enum PreparedValue {
 #[derive(Serialize, Debug, Clone)]
 pub struct PreparedDateTime {
     pub date: DetailedDate,
-    /// `HH:MM`
-    pub time: String,
+    pub time: DetailedTime,
     /// ISO 8601 without time zone, e.g. `2026-12-18T14:05:00`
     pub iso: String,
+}
+
+impl From<NaiveDateTime> for PreparedDateTime {
+    fn from(value: NaiveDateTime) -> Self {
+        PreparedDateTime {
+            date: value.date().into(),
+            time: value.time().into(),
+            iso: value.format("%Y-%m-%dT%H:%M:%S").to_string(),
+        }
+    }
+}
+
+/// A time of day in its parts, so templates can format it as they like
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct DetailedTime {
+    /// 0..=23
+    pub hour: u32,
+    pub hour_leading_zero: String,
+    /// 1..=12, for the 12-hour clock
+    pub hour_12: u32,
+    /// Whether the time is before noon, for the 12-hour clock
+    pub am: bool,
+    pub minute: u32,
+    pub minute_leading_zero: String,
+    pub second: u32,
+    pub second_leading_zero: String,
+    /// ISO 8601, e.g. `14:05:00`
+    pub iso: String,
+}
+
+impl From<chrono::NaiveTime> for DetailedTime {
+    fn from(value: chrono::NaiveTime) -> Self {
+        let (pm, hour_12) = value.hour12();
+        DetailedTime {
+            hour: value.hour(),
+            hour_leading_zero: add_leading_zero(value.hour()),
+            hour_12,
+            am: !pm,
+            minute: value.minute(),
+            minute_leading_zero: add_leading_zero(value.minute()),
+            second: value.second(),
+            second_leading_zero: add_leading_zero(value.second()),
+            iso: value.format("%H:%M:%S").to_string(),
+        }
+    }
 }
 
 /// Value of a radio button or select
@@ -812,5 +857,22 @@ mod json_map_tests {
         let a = bincode::encode_to_vec(JsonMap::default(), bincode::config::standard()).unwrap();
         let b = bincode::encode_to_vec(HashMap::<String, String>::new(), bincode::config::standard()).unwrap();
         assert_eq!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod detailed_time_tests {
+    use super::*;
+
+    #[test]
+    fn splits_times() {
+        let time = DetailedTime::from(chrono::NaiveTime::from_hms_opt(14, 5, 9).unwrap());
+        assert_eq!((time.hour, time.hour_12, time.am), (14, 2, false));
+        assert_eq!(time.hour_leading_zero, "14");
+        assert_eq!(time.minute_leading_zero, "05");
+        assert_eq!(time.second_leading_zero, "09");
+        assert_eq!(time.iso, "14:05:09");
+        let midnight = DetailedTime::from(chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+        assert_eq!((midnight.hour_12, midnight.am), (12, true));
     }
 }
